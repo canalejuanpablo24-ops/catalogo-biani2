@@ -1,5 +1,4 @@
+# Google must be able to crawl pages to read their noindex meta tags.
+# The noindex rule is declared in every HTML page; robots.txt does not support it.
 User-agent: *
 Allow: /
-
-# Prevent search engines from indexing any part of this catalog
-Noindex: /
