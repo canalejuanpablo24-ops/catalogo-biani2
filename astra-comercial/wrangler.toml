@@ -1,0 +1,19 @@
+name = "astra-comercial-juan-piloto"
+main = "src/worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+ENABLE_WEBHOOK = "no"
+ENABLE_REPLIES = "no"
+ENABLE_OPENAI = "no"
+OPENAI_DAILY_CALLS = "0"
+
+[[durable_objects.bindings]]
+name = "ASTRA_STATE"
+class_name = "AstraState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AstraState"]

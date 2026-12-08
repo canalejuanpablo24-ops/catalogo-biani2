@@ -1,0 +1,50 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import worker,{accept,sign} from '../src/worker.mjs';
+import {interact,localIntent,match,snapshot} from '../src/core.mjs';
+import {catalogRows} from '../src/catalog.mjs';
+const items=[{code:'100',name:'Té clásico 100',cents:155050,step:2},{code:'101',name:'Té limón',cents:90000,step:1},{code:'102',name:'Galletita',cents:50500,step:2,unavailable:true},{code:'103',name:'Yerba',cents:89000,step:null}];
+const e={META_PHONE_ID:'123456789',META_WABA_ID:'234567890',PILOT_NUMBERS:'5491111111111',BLOCKED_NUMBERS:'5491111111112',META_APP_SECRET:'demo-11111111111111111111111111111111',META_VERIFY_TOKEN:'demo-22222222222222222222222222222222',PANEL_PASSWORD:'demo-33333333333333333333333333333333',ENABLE_WEBHOOK:'yes'};
+const now=Date.now();
+const message={from:e.PILOT_NUMBERS,id:'wamid.foo=',timestamp:String(Math.floor(now/1000)),type:'text',text:{body:'hola'}};
+const event=(m={},meta={})=>({object:'whatsapp_business_account',entry:[{id:e.META_WABA_ID,changes:[{field:'messages',value:{metadata:{phone_number_id:e.META_PHONE_ID,...meta},messages:[{...message,...m}]}}]}]});
+const make=()=>({cart:{}});
+const run=(state,s,catalog=items)=>interact(state,localIntent(s),async()=>catalog,now,'order-1');
+test('búsqueda por código, acentos y varios productos',()=>{assert.deepEqual(match(items,'té').map(x=>x.code),['100','101']);assert.equal(match(items,'100')[0].name,'Té clásico 100');assert.equal(match(items,'te clasico')[0].code,'100');});
+test('no toma un producto ambiguo',async()=>{const s=make();assert.match(await run(s,'agregame 2 té'),/exacto/);assert.deepEqual(s.cart,{});});
+test('mínimos y múltiplos no se redondean',async()=>{const s=make();for(const n of [1,3])assert.match(await run(s,'agrega '+n+' 100'),/múltiplos de 2/);assert.deepEqual(s.cart,{});});
+test('cantidad por omisión no se inventa',async()=>{const s=make();assert.match(await run(s,'agrega 100'),/indicá cantidad/);assert.deepEqual(s.cart,{});});
+test('no agrega no disponible ni sin mínimo',async()=>{const s=make();for(const x of ['102','103'])assert.match(await run(s,'agrega 2 '+x),/No agregué/);assert.deepEqual(s.cart,{});});
+test('carrito suma y calcula en centavos',async()=>{const s=make();await run(s,'agrega 2 100');await run(s,'agrega 4 100');assert.equal(s.cart['100'],6);assert.equal(snapshot(s.cart,items)[0].total,930300);assert.match(await run(s,'carrito'),/9.303,00/);});
+test('carrito puede quitar y vaciar',async()=>{const s=make();await run(s,'agrega 2 100');await run(s,'saca 100');assert.deepEqual(s.cart,{});await run(s,'agrega 2 100');await run(s,'vaciar carrito');assert.deepEqual(s.cart,{});});
+test('confirma solo borrador, id antes de aprobar',async()=>{const s=make();await run(s,'agrega 2 100');await run(s,'carrito');assert.match(await run(s,'CONFIRMAR'),/No es un pedido confirmado/);assert.equal(s.newOrder.status,'pending');assert.match(await run(s,'confirmar'),/Ya hay/);assert.deepEqual(s.cart,{});});
+test('precio confirmado es el verificado al armar borrador',async()=>{const s=make();await run(s,'agrega 2 100');await run(s,'carrito');const changed=[{...items[0],cents:170000}];assert.match(await run(s,'confirmar',changed),/actualizado/);assert.equal(s.newOrder,undefined);await run(s,'confirmar',changed);assert.equal(s.newOrder.items[0].total,340000);});
+test('si cambió presentación conserva carrito y no confirma',async()=>{const s=make();await run(s,'agrega 2 100');assert.match(await run(s,'confirmar',[{...items[0],step:3}]),/Revisá/);assert.equal(s.newOrder,undefined);assert.equal(s.cart['100'],2);});
+test('sin fuente oficial no se cotiza y se conserva el carrito',async()=>{const s=make();await run(s,'agrega 2 100');assert.match(await interact(s,localIntent('confirmar'),async()=>{throw Error()},now,'id'),/no pude verificar/);assert.equal(s.cart['100'],2);});
+test('handoff no asegura stock',async()=>{let s=make();assert.match(await run(s,'stock'),/Juan/);assert.equal(s.handoff,now);});
+test('no se confirma por frase indirecta',()=>{assert.equal(localIntent('no confirmar'),null);assert.equal(localIntent('te confirmo luego'),null);});
+test('allowlist, grupo, laboral, cambios ajenos y eventos viejos',()=>{assert.equal(accept(event(),e,now).length,1);assert.equal(accept(event({context:{group_id:'x'}}),e,now).length,0);assert.equal(accept(event({from:e.BLOCKED_NUMBERS}),{...e,PILOT_NUMBERS:e.PILOT_NUMBERS+','+e.BLOCKED_NUMBERS},now).length,0);assert.equal(accept(event({from:'5491111111119'}),e,now).length,0);assert.equal(accept(event({timestamp:'20'}),e,now).length,0);assert.equal(accept(event({}, {phone_number_id:'77777777'}),e,now).length,0);assert.equal(accept(event(),{...e,META_WABA_ID:'wrong'},now).length,0);});
+test('webhook verifica desafío y rechaza clave incorrecta',async()=>{const q=(t)=>new Request('https://pilot.test/webhook?hub.mode=subscribe&hub.verify_token='+t+'&hub.challenge=222');assert.equal(await (await worker.fetch(q(e.META_VERIFY_TOKEN),e)).text(),'222');assert.equal((await worker.fetch(q('invalid'),e)).status,403);});
+test('HMAC exacto; sin token o JSON modificado no se acepta',async()=>{
+ const raw=JSON.stringify(event()),signature=await sign(e.META_APP_SECRET,new TextEncoder().encode(raw));let called=0;
+ const env={...e,ASTRA_STATE:{idFromName(){},get:()=>({fetch:async(url,opts)=>{called++;assert.equal(JSON.parse(opts.body)[0].id,message.id);return new Response('ok');}})}};
+ const req=(body,sig)=>new Request('https://pilot.test/webhook',{method:'POST',body,headers:{'x-hub-signature-256':sig}});
+ assert.equal((await worker.fetch(req(raw,signature),env)).status,200);
+ assert.equal((await worker.fetch(req(raw+' ',signature),env)).status,403);
+ assert.equal((await worker.fetch(req(raw,''),env)).status,403);
+ assert.equal((await worker.fetch(req(raw,signature),{...env,ENABLE_WEBHOOK:'no'})).status,503);
+ assert.equal(called,1);
+});
+test('panel requiere autenticación y no acepta aprobación desde otro origen',async()=>{
+ const base='https://pilot.test', headers={authorization:'Basic '+btoa('juan:'+e.PANEL_PASSWORD)};
+ assert.equal((await worker.fetch(new Request(base+'/panel'),e)).status,401);
+ assert.equal((await worker.fetch(new Request(base+'/panel'),{...e,PANEL_PASSWORD:''})).status,404);
+ assert.equal((await worker.fetch(new Request(base+'/panel/order/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',{method:'POST',headers:{...headers,origin:'https://other.test','content-type':'application/x-www-form-urlencoded'},body:'status=approved'}),e)).status,403);
+});
+
+test('fuente Biani: centavos, mínimo, duplicados, archivados y lista vencida',()=>{
+ const raw={stale:false,capturedAt:new Date(now).toISOString(),archivedCodes:['2'],products:[{code:'1',name:'Producto',price:145010,min:3,sharedUnavailable:true},{code:'2',name:'Archivado'},{code:'3',name:'Repetido'},{code:'3',name:'Repetido'},{code:'4',name:'Oculto',hidden:true}]};
+ assert.deepEqual(catalogRows(raw,now),[{code:'1',name:'Producto',cents:145010,step:3,unavailable:true,keywords:''}]);
+ assert.throws(()=>catalogRows(raw,now+11*60000),/no verificada/);
+ assert.throws(()=>catalogRows({...raw,stale:true},now),/no verificada/);
+});
